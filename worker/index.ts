@@ -4,6 +4,7 @@ import handler from "vinext/server/app-router-entry";
 import { applyTrainingRange, assignMissingSerials, CertificateSettings, DEFAULT_CERTIFICATE_SETTINGS, formatTrainingRange, isIsoDate, parseCertificateSettings, participantSerial, recordGroupNumber, sanitizeCertificateSettings } from "../app/certificates/settings";
 import { BASE_PDF_PATH, buildCertificatePdf } from "./certificate-pdf";
 import { certificateKey } from "../app/certificates/key";
+import { isEmail, NameDisplay, normalizeSerial, PROGRAM_LABELS, programOf, publicName, REVIEW_MAX, REVIEW_MIN, reviewInviteEmail, splitParticipantLine, surnameMatches } from "../app/reviews/shared";
 
 interface Env {
   ASSETS: Fetcher;
@@ -90,6 +91,9 @@ async function ensureAdminDb(env: Env) {
     env.DB.prepare("CREATE TABLE IF NOT EXISTS certificate_links (token TEXT PRIMARY KEY, slug TEXT NOT NULL, name_key TEXT NOT NULL, display_name TEXT NOT NULL, created_at INTEGER NOT NULL, UNIQUE (slug, name_key))"),
     env.DB.prepare("CREATE TABLE IF NOT EXISTS training_dates (slug TEXT PRIMARY KEY, start_date TEXT NOT NULL, end_date TEXT NOT NULL, updated_at INTEGER NOT NULL)"),
     env.DB.prepare("CREATE TABLE IF NOT EXISTS certificate_settings (slug TEXT PRIMARY KEY, settings_json TEXT NOT NULL, updated_at INTEGER NOT NULL)"),
+    env.DB.prepare("CREATE TABLE IF NOT EXISTS graduate_contacts (slug TEXT NOT NULL, name_key TEXT NOT NULL, email TEXT NOT NULL, review_token TEXT NOT NULL UNIQUE, invited_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (slug, name_key))"),
+    env.DB.prepare("CREATE TABLE IF NOT EXISTS graduate_reviews (id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT NOT NULL, name_key TEXT NOT NULL, full_name TEXT NOT NULL, name_display TEXT NOT NULL DEFAULT 'initial', program TEXT NOT NULL, training TEXT NOT NULL, year TEXT, profession TEXT, city TEXT, body TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', featured INTEGER NOT NULL DEFAULT 0, consent_at INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE (slug, name_key))"),
+    env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_graduate_reviews_status ON graduate_reviews(status)"),
   ]);
   for (const [slug, title, subtitle, graduates] of seedRecords) await env.DB.prepare("INSERT OR IGNORE INTO verification_records (slug,title,subtitle,graduates_json,created_at,updated_at) VALUES (?,?,?,?,?,?)").bind(slug, title, subtitle, JSON.stringify(graduates), now, now).run();
   if (env.BOOTSTRAP_PASSWORD_HASH) for (const email of ADMIN_EMAILS) await env.DB.prepare("INSERT OR IGNORE INTO admin_credentials (email,password_hash,updated_at) VALUES (?,?,?)").bind(email, env.BOOTSTRAP_PASSWORD_HASH, now).run();
@@ -233,16 +237,20 @@ async function handleAdminRecords(request:Request, env:Env) {
       const slug=String(record.slug); const graduates=parseGraduates(String(record.graduates_json||"[]"));
       const certificateLinks=await ensureCertificateLinks(env,slug,graduates);
       const settings=await certificateSettingsFor(env,slug,String(record.title||""),graduates,settingsBySlug.get(slug));
-      records.push({...record,certificate_links:certificateLinks,training_range:formatTrainingRange(record.training_start as string|null,record.training_end as string|null),certificate_settings:sanitizeCertificateSettings(settings,graduates)});
+      const contacts=Object.fromEntries((await env.DB.prepare("SELECT name_key,email,invited_at FROM graduate_contacts WHERE slug=?").bind(slug).all<{name_key:string;email:string;invited_at:number|null}>()).results.map((row:{name_key:string;email:string;invited_at:number|null})=>[row.name_key,{email:row.email,invited_at:row.invited_at}]));
+      const contactsByName=Object.fromEntries(graduates.map(name=>[name,contacts[certificateKey(name)]]).filter(([,contact])=>contact));
+      records.push({...record,contacts:contactsByName,certificate_links:certificateLinks,training_range:formatTrainingRange(record.training_start as string|null,record.training_end as string|null),certificate_settings:sanitizeCertificateSettings(settings,graduates)});
     }
     return Response.json({ok:true,records});
   }
   if(!validOrigin(request)) return jsonError("Geçersiz istek kaynağı.",403);
-  const data=await request.json().catch(()=>null) as {record?:Record<string,unknown>}|null; const r=data?.record||{}; const title=String(r.title||"").trim().slice(0,180); const rawSlug=String(r.slug||"").trim(); const slug=slugify(rawSlug||title); const graduates=Array.isArray(r.graduates)?r.graduates.map(x=>String(x).trim()).filter(Boolean).slice(0,500):[];
+  const data=await request.json().catch(()=>null) as {record?:Record<string,unknown>}|null; const r=data?.record||{}; const title=String(r.title||"").trim().slice(0,180); const rawSlug=String(r.slug||"").trim(); const slug=slugify(rawSlug||title); const lines=Array.isArray(r.graduates)?r.graduates.map(x=>splitParticipantLine(String(x))).filter(line=>line.name).slice(0,500):[]; const graduates=lines.map(line=>line.name);
+  const badEmail=lines.find(line=>line.email && !isEmail(line.email)); if(badEmail) return jsonError(`${badEmail.name} için e-posta adresi geçerli değil.`);
   if(!slug || !title) return jsonError("Grup adı ve bağlantı adı gereklidir."); const now=Date.now();
   const startInput=String(r.trainingStart||"").trim(); const endInput=String(r.trainingEnd||"").trim();
   if((startInput && !isIsoDate(startInput)) || (endInput && !isIsoDate(endInput))) return jsonError("Geçerli bir eğitim tarih aralığı seçin.");
   await env.DB.prepare("INSERT INTO verification_records (slug,title,subtitle,graduates_json,note,certificate_url,certificate_label,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(slug) DO UPDATE SET title=excluded.title,subtitle=excluded.subtitle,graduates_json=excluded.graduates_json,note=excluded.note,certificate_url=excluded.certificate_url,certificate_label=excluded.certificate_label,updated_at=excluded.updated_at").bind(slug,title,String(r.subtitle||"").trim().slice(0,400)||null,JSON.stringify(graduates),String(r.note||"").trim().slice(0,1200)||null,String(r.certificateUrl||"").trim().slice(0,400)||null,String(r.certificateLabel||"").trim().slice(0,180)||null,now,now).run();
+  await saveGraduateContacts(env,slug,lines,now);
   if(!startInput && !endInput) await env.DB.prepare("DELETE FROM training_dates WHERE slug=?").bind(slug).run();
   else {
     let start=startInput||endInput; let end=endInput||startInput; if(end<start) [start,end]=[end,start];
@@ -362,6 +370,141 @@ async function handleCertificateSettings(request:Request, env:Env) {
   return Response.json({ok:true,settings:sanitizeCertificateSettings(complete,graduates)});
 }
 
+/** Emails typed next to participant names. A line without an email removes that person's stored address. */
+async function saveGraduateContacts(env:Env, slug:string, lines:{name:string;email:string|null}[], now:number) {
+  const statements=lines.map(line=>{
+    const key=certificateKey(line.name);
+    return line.email
+      ? env.DB.prepare("INSERT INTO graduate_contacts (slug,name_key,email,review_token,invited_at,created_at,updated_at) VALUES (?,?,?,?,NULL,?,?) ON CONFLICT(slug,name_key) DO UPDATE SET email=excluded.email,invited_at=CASE WHEN graduate_contacts.email=excluded.email THEN graduate_contacts.invited_at ELSE NULL END,updated_at=excluded.updated_at").bind(slug,key,line.email,randomToken(),now,now)
+      : env.DB.prepare("DELETE FROM graduate_contacts WHERE slug=? AND name_key=?").bind(slug,key);
+  });
+  if(statements.length) await env.DB.batch(statements);
+}
+
+type Graduate={slug:string;name:string;nameKey:string;fullName:string;training:string;program:keyof typeof PROGRAM_LABELS;year:string|null};
+
+async function graduateFromRecord(env:Env, slug:string, listedName:string):Promise<Graduate|null> {
+  const record=await env.DB.prepare("SELECT v.title,v.graduates_json,t.start_date AS training_start,t.end_date AS training_end FROM verification_records v LEFT JOIN training_dates t ON t.slug=v.slug WHERE v.slug=?").bind(slug).first<{title:string;graduates_json:string;training_start:string|null;training_end:string|null}>();
+  if(!record) return null;
+  const graduates=parseGraduates(record.graduates_json);
+  const listed=graduates.find(name=>name===listedName || certificateKey(name)===listedName);
+  if(!listed) return null;
+  const settingsRow=await env.DB.prepare("SELECT settings_json FROM certificate_settings WHERE slug=?").bind(slug).first<{settings_json:string}>();
+  const settings=parseCertificateSettings(settingsRow?.settings_json);
+  const program=programOf(record.title,slug);
+  const year=(record.training_end||record.training_start||"").slice(0,4) || record.title.match(/20\d\d/)?.[0] || null;
+  return {slug,name:listed,nameKey:certificateKey(listed),fullName:(settings?.names?.[listed]||listed.split(" · ")[0]).replace(/^(Psk\.|Dr\.|Uzm\.)\s*/i,"").trim(),training:PROGRAM_LABELS[program],program,year};
+}
+
+/** Finds the graduate behind a personal invite link, or behind a certificate serial number plus surname. */
+async function findGraduate(env:Env, input:{invite?:string;serial?:string;name?:string}):Promise<Graduate|null> {
+  await ensureAdminDb(env);
+  const invite=String(input.invite||"").trim();
+  if(invite) {
+    if(!/^[A-Za-z0-9_-]{20,64}$/.test(invite)) return null;
+    const contact=await env.DB.prepare("SELECT slug,name_key FROM graduate_contacts WHERE review_token=?").bind(invite).first<{slug:string;name_key:string}>();
+    return contact ? graduateFromRecord(env,contact.slug,contact.name_key) : null;
+  }
+  const serial=normalizeSerial(String(input.serial||"")); const name=String(input.name||"").trim();
+  if(serial.length<3 || name.length<2) return null;
+  const records=await env.DB.prepare("SELECT v.slug,v.title,v.graduates_json,s.settings_json FROM verification_records v LEFT JOIN certificate_settings s ON s.slug=v.slug").all<{slug:string;title:string;graduates_json:string;settings_json:string|null}>();
+  for(const record of records.results) {
+    const graduates=parseGraduates(record.graduates_json); if(!graduates.length) continue;
+    const settings=await certificateSettingsFor(env,record.slug,record.title,graduates,record.settings_json);
+    const listed=graduates.find(item=>normalizeSerial(participantSerial(settings,item)||"")===serial);
+    if(listed && surnameMatches(name,settings.names[listed]||listed.split(" · ")[0])) return graduateFromRecord(env,record.slug,listed);
+  }
+  return null;
+}
+
+async function handleReviewVerify(request:Request, env:Env) {
+  if(!validOrigin(request) || authRateLimited(request,"review-verify",12)) return jsonError("Çok fazla deneme yapıldı. Lütfen 15 dakika sonra tekrar deneyin.",429);
+  const data=await request.json().catch(()=>null) as {invite?:string;serial?:string;name?:string}|null;
+  const graduate=await findGraduate(env,data||{});
+  if(!graduate) return jsonError(data?.invite?"Bu davet bağlantısı geçerli değil. Sertifika numaranızla devam edebilirsiniz.":"Bu sertifika numarası ve soyadıyla eşleşen bir mezun kaydı bulunamadı.",404);
+  const existing=await env.DB.prepare("SELECT status,body,profession,city,name_display FROM graduate_reviews WHERE slug=? AND name_key=?").bind(graduate.slug,graduate.nameKey).first<{status:string;body:string;profession:string|null;city:string|null;name_display:string}>();
+  return Response.json({ok:true,graduate:{fullName:graduate.fullName,training:graduate.training,year:graduate.year},existing:existing||null},{headers:{"Cache-Control":"no-store"}});
+}
+
+async function handleReviewSubmit(request:Request, env:Env) {
+  if(!validOrigin(request) || authRateLimited(request,"review-submit",6)) return jsonError("Çok fazla deneme yapıldı. Lütfen 15 dakika sonra tekrar deneyin.",429);
+  const data=await request.json().catch(()=>null) as {invite?:string;serial?:string;name?:string;body?:string;profession?:string;city?:string;nameDisplay?:string;consent?:boolean;website?:string}|null;
+  if(!data) return jsonError("Form bilgileri okunamadı.");
+  if(data.website) return Response.json({ok:true});
+  const graduate=await findGraduate(env,data);
+  if(!graduate) return jsonError("Mezun kaydınız doğrulanamadı. Lütfen sayfayı yenileyip tekrar deneyin.",404);
+  const body=String(data.body||"").replace(/\r/g,"").replace(/\n{3,}/g,"\n\n").trim();
+  if(body.length<REVIEW_MIN) return jsonError(`Yorumunuz en az ${REVIEW_MIN} karakter olmalı.`);
+  if(body.length>REVIEW_MAX) return jsonError(`Yorumunuz en fazla ${REVIEW_MAX} karakter olabilir.`);
+  if(data.consent!==true) return jsonError("Yorumunuzun yayımlanması için onay kutusunu işaretleyin.");
+  const nameDisplay:NameDisplay=data.nameDisplay==="full"?"full":"initial";
+  const now=Date.now();
+  await env.DB.prepare("INSERT INTO graduate_reviews (slug,name_key,full_name,name_display,program,training,year,profession,city,body,status,featured,consent_at,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,'pending',0,?,?,?) ON CONFLICT(slug,name_key) DO UPDATE SET full_name=excluded.full_name,name_display=excluded.name_display,profession=excluded.profession,city=excluded.city,body=excluded.body,status='pending',featured=0,consent_at=excluded.consent_at,updated_at=excluded.updated_at")
+    .bind(graduate.slug,graduate.nameKey,graduate.fullName,nameDisplay,graduate.program,graduate.training,graduate.year,String(data.profession||"").trim().slice(0,80)||null,String(data.city||"").trim().slice(0,60)||null,body,now,now,now).run();
+  if(env.RESEND_API_KEY) await fetch("https://api.resend.com/emails",{method:"POST",headers:{Authorization:`Bearer ${env.RESEND_API_KEY}`,"Content-Type":"application/json"},body:JSON.stringify({from:"Eğitim Enstitüsü <info@eenstitu.com>",to:["info@eenstitu.com"],subject:`Yeni mezun yorumu onay bekliyor · ${graduate.fullName}`,html:`<h2>Yeni mezun yorumu</h2><p><strong>${escapeHtml(graduate.fullName)}</strong> · ${escapeHtml(graduate.training)}</p><p>${escapeHtml(body).replaceAll("\n","<br>")}</p><p><a href="https://eenstitu.com/admin#yorumlar">Yönetim panelinde incele</a></p>`})}).catch(()=>null);
+  return Response.json({ok:true});
+}
+
+async function handlePublicReviews(env:Env) {
+  await ensureAdminDb(env);
+  const rows=await env.DB.prepare("SELECT id,full_name,name_display,program,training,year,profession,city,body,featured FROM graduate_reviews WHERE status='approved' ORDER BY featured DESC, updated_at DESC LIMIT 200").all<{id:number;full_name:string;name_display:NameDisplay;program:keyof typeof PROGRAM_LABELS;training:string;year:string|null;profession:string|null;city:string|null;body:string;featured:number}>();
+  const reviews=rows.results.map((row:{id:number;full_name:string;name_display:NameDisplay;program:keyof typeof PROGRAM_LABELS;training:string;year:string|null;profession:string|null;city:string|null;body:string;featured:number})=>({id:row.id,name:publicName(row.full_name,row.name_display),program:row.program,training:row.training,year:row.year,profession:row.profession,city:row.city,body:row.body,featured:Boolean(row.featured)}));
+  return Response.json({ok:true,reviews},{headers:{"Cache-Control":"public, max-age=60"}});
+}
+
+async function handleAdminReviews(request:Request, env:Env) {
+  const email=await authenticatedEmail(request,env); if(!email) return jsonError("Oturum gerekli.",401);
+  if(request.method==="GET") {
+    const rows=await env.DB.prepare("SELECT id,full_name,name_display,program,training,year,profession,city,body,status,featured,created_at,updated_at FROM graduate_reviews ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'approved' THEN 1 ELSE 2 END, updated_at DESC").all();
+    return Response.json({ok:true,reviews:rows.results},{headers:{"Cache-Control":"no-store"}});
+  }
+  if(!validOrigin(request)) return jsonError("Geçersiz istek kaynağı.",403);
+  const data=await request.json().catch(()=>null) as {id?:number;action?:string;body?:string}|null;
+  const id=Number(data?.id); if(!Number.isInteger(id)) return jsonError("Yorum bulunamadı.",404);
+  const now=Date.now();
+  switch(data?.action) {
+    case "approve": await env.DB.prepare("UPDATE graduate_reviews SET status='approved',updated_at=? WHERE id=?").bind(now,id).run(); break;
+    case "reject": await env.DB.prepare("UPDATE graduate_reviews SET status='rejected',featured=0,updated_at=? WHERE id=?").bind(now,id).run(); break;
+    case "feature": await env.DB.prepare("UPDATE graduate_reviews SET featured=1,updated_at=? WHERE id=? AND status='approved'").bind(now,id).run(); break;
+    case "unfeature": await env.DB.prepare("UPDATE graduate_reviews SET featured=0,updated_at=? WHERE id=?").bind(now,id).run(); break;
+    case "edit": {
+      const body=String(data?.body||"").trim();
+      if(body.length<10 || body.length>REVIEW_MAX+200) return jsonError("Yorum metni çok kısa veya çok uzun.");
+      await env.DB.prepare("UPDATE graduate_reviews SET body=?,updated_at=? WHERE id=?").bind(body,now,id).run(); break;
+    }
+    case "delete": await env.DB.prepare("DELETE FROM graduate_reviews WHERE id=?").bind(id).run(); break;
+    default: return jsonError("Bilinmeyen işlem.");
+  }
+  return Response.json({ok:true});
+}
+
+/** Sends the branded review invitation to the given participants of a record (all with an email when none given). */
+async function handleReviewInvites(request:Request, env:Env) {
+  const email=await authenticatedEmail(request,env); if(!email) return jsonError("Oturum gerekli.",401);
+  if(!validOrigin(request)) return jsonError("Geçersiz istek kaynağı.",403);
+  if(!env.RESEND_API_KEY) return jsonError("E-posta hizmeti yapılandırılmadığı için davet gönderilemedi.",503);
+  const data=await request.json().catch(()=>null) as {slug?:string;names?:string[];onlyNew?:boolean}|null;
+  const slug=String(data?.slug||"");
+  const record=await env.DB.prepare("SELECT graduates_json FROM verification_records WHERE slug=?").bind(slug).first<{graduates_json:string}>();
+  if(!record) return jsonError("Kayıt bulunamadı.",404);
+  const listed=parseGraduates(record.graduates_json);
+  const wanted=Array.isArray(data?.names)&&data.names.length?new Set(data.names.map(name=>certificateKey(String(name)))):null;
+  const contacts=(await env.DB.prepare("SELECT name_key,email,review_token,invited_at FROM graduate_contacts WHERE slug=?").bind(slug).all<{name_key:string;email:string;review_token:string;invited_at:number|null}>()).results
+    .filter((contact:{name_key:string;email:string;review_token:string;invited_at:number|null})=>listed.some(name=>certificateKey(name)===contact.name_key) && (!wanted||wanted.has(contact.name_key)) && !(data?.onlyNew && contact.invited_at));
+  if(!contacts.length) return jsonError("Davet gönderilecek e-posta adresi bulunamadı.");
+  const origin=new URL(request.url).origin;
+  let sent=0; const failed:string[]=[];
+  for(const contact of contacts.slice(0,100)) {
+    const graduate=await graduateFromRecord(env,slug,contact.name_key); if(!graduate) continue;
+    const url=`${origin}/mezunlar/yorum?davet=${encodeURIComponent(contact.review_token)}`;
+    const message=reviewInviteEmail({name:graduate.fullName,training:graduate.training,url,origin});
+    const response=await fetch("https://api.resend.com/emails",{method:"POST",headers:{Authorization:`Bearer ${env.RESEND_API_KEY}`,"Content-Type":"application/json"},body:JSON.stringify({from:"Eğitim Enstitüsü <info@eenstitu.com>",to:[contact.email],reply_to:"info@eenstitu.com",subject:message.subject,html:message.html,text:message.text})}).catch(()=>null);
+    if(response?.ok) { sent+=1; await env.DB.prepare("UPDATE graduate_contacts SET invited_at=? WHERE slug=? AND name_key=?").bind(Date.now(),slug,contact.name_key).run(); }
+    else failed.push(graduate.fullName);
+  }
+  return Response.json({ok:true,sent,failed});
+}
+
 function withSecurityHeaders(response: Response) {
   const headers = new Headers(response.headers);
   headers.set("X-Content-Type-Options", "nosniff");
@@ -381,7 +524,7 @@ function seoResponse(request: Request, response: Response) {
     headers.set("Link", `<https://eenstitu.com${url.pathname}>; rel="canonical"`);
   }
 
-  if (url.pathname === "/admin" || url.pathname.startsWith("/api/") || url.pathname.startsWith("/sertifika/")) {
+  if (url.pathname === "/admin" || url.pathname === "/mezunlar/yorum" || url.pathname.startsWith("/api/") || url.pathname.startsWith("/sertifika/")) {
     headers.set("X-Robots-Tag", "noindex, nofollow, noarchive");
   }
 
@@ -401,6 +544,7 @@ function sitemapXml() {
     ["/programlar", "weekly", "0.9"],
     ["/iletisim", "monthly", "0.7"],
     ["/instagram", "weekly", "0.6"],
+    ["/mezunlar", "weekly", "0.7"],
   ];
   const urls = pages.map(([path, changefreq, priority]) => `<url><loc>https://eenstitu.com${path}</loc><lastmod>${lastmod}</lastmod><changefreq>${changefreq}</changefreq><priority>${priority}</priority></url>`).join("");
   return new Response(`<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${urls}</urlset>`, {
@@ -443,6 +587,14 @@ const worker = {
       response = request.method === "POST" ? await handlePasswordReset(request, env) : new Response("Method Not Allowed", { status: 405 });
     } else if (url.pathname === "/api/admin/records") {
       response = ["GET", "POST"].includes(request.method) ? await handleAdminRecords(request, env) : new Response("Method Not Allowed", { status: 405, headers:{Allow:"GET, POST"} });
+    } else if (url.pathname === "/api/reviews") {
+      response = request.method === "GET" ? await handlePublicReviews(env) : request.method === "POST" ? await handleReviewSubmit(request, env) : new Response("Method Not Allowed", { status: 405, headers:{Allow:"GET, POST"} });
+    } else if (url.pathname === "/api/reviews/verify") {
+      response = request.method === "POST" ? await handleReviewVerify(request, env) : new Response("Method Not Allowed", { status: 405, headers:{Allow:"POST"} });
+    } else if (url.pathname === "/api/admin/reviews") {
+      response = ["GET", "POST"].includes(request.method) ? await handleAdminReviews(request, env) : new Response("Method Not Allowed", { status: 405, headers:{Allow:"GET, POST"} });
+    } else if (url.pathname === "/api/admin/review-invites") {
+      response = request.method === "POST" ? await handleReviewInvites(request, env) : new Response("Method Not Allowed", { status: 405, headers:{Allow:"POST"} });
     } else if (url.pathname === "/api/verification") {
       response = request.method === "GET" ? await handleVerification(request, env) : new Response("Method Not Allowed", { status: 405, headers:{Allow:"GET"} });
     } else if (certificateMatch) {

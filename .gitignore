@@ -46,3 +46,6 @@ next-env.d.ts
 /backups/
 verification-records-backup.json
 *.tsbuildinfo
+
+# Local Cloudflare secrets
+.dev.vars

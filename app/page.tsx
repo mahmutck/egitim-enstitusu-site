@@ -6,6 +6,7 @@ import ContactTiles from "./components/ContactTiles";
 import BreathField from "./components/BreathField";
 import CountUp from "./components/CountUp";
 import CertificateSpecimen from "./components/CertificateSpecimen";
+import ReviewBand from "./components/ReviewBand";
 import useScrollEffects from "./components/useScrollEffects";
 
 type Language = "tr" | "en";
@@ -555,6 +556,8 @@ export default function Home() {
           <CertificateSpecimen language={language} />
         </div>
       </section>
+
+      <ReviewBand language={language} />
 
       <section id="medya" className="section media-section">
         <div className="section-heading split-heading">
