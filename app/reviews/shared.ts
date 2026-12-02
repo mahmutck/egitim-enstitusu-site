@@ -83,18 +83,58 @@ export function surnameMatches(typedName: string, participantName: string) {
   return Boolean(surname && surname.length >= 2 && words.has(surname));
 }
 
+/** Invitations go out automatically this many days after the training's last day. */
+export const INVITE_DELAY_DAYS = 3;
+/** Graduates who have not written a review get one reminder this many days after the invitation. */
+export const REMINDER_DELAY_DAYS = 7;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** Today's date in Istanbul as YYYY-MM-DD; training dates are stored as Istanbul calendar days. */
+export function istanbulDate(now: number) {
+  return new Date(now + 3 * 60 * 60 * 1000).toISOString().slice(0, 10);
+}
+
+export function addDays(isoDate: string, days: number) {
+  return new Date(Date.parse(`${isoDate}T00:00:00Z`) + days * DAY_MS).toISOString().slice(0, 10);
+}
+
+/** The day the automatic invitation goes out for a training ending on `endDate`. */
+export function inviteDate(endDate: string) {
+  return addDays(endDate, INVITE_DELAY_DAYS);
+}
+
+/** Latest training end date whose invitations are due today. */
+export function inviteCutoff(now: number) {
+  return addDays(istanbulDate(now), -INVITE_DELAY_DAYS);
+}
+
+/** Invitations sent before this moment are due a reminder. */
+export function reminderCutoff(now: number) {
+  return now - REMINDER_DELAY_DAYS * DAY_MS;
+}
+
+/** True once the training's last day has passed; records without dates count as finished. */
+export function trainingFinished(endDate: string | null | undefined, now: number) {
+  return !endDate || endDate < istanbulDate(now);
+}
+
 function escapeHtml(value: string) {
   return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#039;");
 }
 
 /** Branded HTML invitation asking a graduate to write a review. Table layout and inline styles for email clients. */
-export function reviewInviteEmail({ name, training, url, origin }: { name: string; training: string; url: string; origin: string }) {
+export function reviewInviteEmail({ name, training, url, origin, reminder = false }: { name: string; training: string; url: string; origin: string; reminder?: boolean }) {
   const firstName = escapeHtml(name.trim().split(/\s+/)[0] || name);
   const safeTraining = escapeHtml(training);
   const safeUrl = escapeHtml(url);
   const serif = "Georgia, 'Times New Roman', serif";
   const sans = "'Helvetica Neue', Arial, sans-serif";
-  const subject = `${name.trim().split(/\s+/)[0] || name}, eğitim deneyiminizi bizimle paylaşır mısınız?`;
+  const first = name.trim().split(/\s+/)[0] || name;
+  const subject = reminder ? `Hatırlatma: ${first}, deneyiminizi paylaşmak ister misiniz?` : `${first}, eğitim deneyiminizi bizimle paylaşır mısınız?`;
+  const intro = reminder
+    ? `Birkaç gün önce <strong style="color:#0b1d33;">${safeTraining}</strong> deneyiminizi sormak için size yazmıştık. Henüz fırsat bulamadıysanız diye kısa bir hatırlatma bırakıyoruz.`
+    : `<strong style="color:#0b1d33;">${safeTraining}</strong> yolculuğunu bizimle paylaştığınız için teşekkür ederiz.`;
+  const lastLine = reminder ? "Bu konuda size başka e-posta göndermeyeceğiz." : "Bu e-postayı, enstitümüzün bir eğitimini tamamladığınız için aldınız.";
   const html = `<!doctype html>
 <html lang="tr">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light"><title>${escapeHtml(subject)}</title></head>
@@ -110,7 +150,7 @@ export function reviewInviteEmail({ name, training, url, origin }: { name: strin
 </td></tr>
 <tr><td style="padding:28px 48px 8px;">
 <h1 style="margin:0;font-family:${serif};font-size:30px;line-height:1.2;font-weight:normal;color:#0b1d33;">Sevgili ${firstName},</h1>
-<p style="margin:20px 0 0;font-family:${sans};font-size:16px;line-height:1.7;color:#3d4a5c;"><strong style="color:#0b1d33;">${safeTraining}</strong> yolculuğunu bizimle paylaştığınız için teşekkür ederiz.</p>
+<p style="margin:20px 0 0;font-family:${sans};font-size:16px;line-height:1.7;color:#3d4a5c;">${intro}</p>
 <p style="margin:16px 0 0;font-family:${sans};font-size:16px;line-height:1.7;color:#3d4a5c;">Eğitimin size neler kattığını birkaç cümleyle anlatır mısınız? Yorumunuz, bu yola çıkmayı düşünen yeni katılımcılara yol gösterecek.</p>
 </td></tr>
 <tr><td align="center" style="padding:32px 48px 12px;">
@@ -130,13 +170,14 @@ Buton çalışmazsa bu bağlantıyı tarayıcınıza yapıştırın:<br><a href=
 <tr><td style="background:#0b1d33;padding:26px 40px;text-align:center;font-family:${sans};font-size:12px;line-height:1.8;color:#c9d2de;">
 <strong style="color:#e8d5a9;font-family:${serif};font-size:15px;font-weight:normal;">Eğitim Enstitüsü</strong><br>
 <a href="https://eenstitu.com" style="color:#c9d2de;text-decoration:none;">eenstitu.com</a> · +90 505 505 34 20<br>
-Bu e-postayı, enstitümüzün bir eğitimini tamamladığınız için aldınız.
+${lastLine}
 </td></tr>
 </table>
 </td></tr>
 </table>
 </body>
 </html>`;
-  const text = `Sevgili ${name.trim().split(/\s+/)[0] || name},\n\n${training} yolculuğunu bizimle paylaştığınız için teşekkür ederiz. Eğitimin size neler kattığını birkaç cümleyle anlatır mısınız? Yorumunuz yeni katılımcılara yol gösterecek.\n\nYorumunuzu yazmak için: ${url}\n\nEğitim Enstitüsü · eenstitu.com · +90 505 505 34 20`;
+  const textIntro = reminder ? `Birkaç gün önce ${training} deneyiminizi sormak için size yazmıştık; henüz fırsat bulamadıysanız diye kısa bir hatırlatma bırakıyoruz.` : `${training} yolculuğunu bizimle paylaştığınız için teşekkür ederiz.`;
+  const text = `Sevgili ${first},\n\n${textIntro} Eğitimin size neler kattığını birkaç cümleyle anlatır mısınız? Yorumunuz yeni katılımcılara yol gösterecek.\n\nYorumunuzu yazmak için: ${url}\n\nEğitim Enstitüsü · eenstitu.com · +90 505 505 34 20`;
   return { subject, html, text };
 }

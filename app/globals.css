@@ -832,6 +832,12 @@ h1, h2, h3, h4 { font-variation-settings: "SOFT" 60, "WONK" 0; }
 .review-invite-bar p { margin: 0 !important; font-size: 14px; }
 .review-invite-bar b { color: var(--navy); margin-right: 6px; }
 .cert-contact { color: #315e86 !important; }
+.cert-missing-email { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 4px; color: #8a4b0f !important; font-weight: 600; }
+.cert-missing-email span { display: inline-grid; place-items: center; width: 16px; height: 16px; border-radius: 50%; background: #e9a23b; color: #fff; font-size: 11px; font-weight: 800; }
+.cert-missing-email button { padding: 0; border: 0; background: none; color: #315e86; font: inherit; font-weight: 700; text-decoration: underline; cursor: pointer; }
+.review-invite-missing { display: block; margin-top: 6px; padding: 8px 10px; background: #fbefd9; border-left: 3px solid #e9a23b; color: #6b3d0c; font-size: 13px; line-height: 1.5; }
+.admin-records .records-missing-email { color: #8a4b0f; font-weight: 700; }
+.review-invite-auto { display: block; margin-top: 6px; color: #5b6676; font-size: 13px; line-height: 1.5; }
 .reviews-manager { margin-top: 48px !important; }
 .reviews-tabs { display: flex; flex-wrap: wrap; gap: 8px; margin: 18px 0 8px; }
 .reviews-tabs button { padding: 9px 16px; border: 1px solid var(--line); background: #fff; color: var(--navy); cursor: pointer; font-size: 12px; font-weight: 800; letter-spacing: .04em; }

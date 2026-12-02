@@ -6,7 +6,7 @@ const env = {
   ASSETS: { fetch: async () => new Response("Not found", { status: 404 }) },
   DB: {
     prepare(sql) {
-      assert.match(sql, /^(CREATE (TABLE|INDEX) IF NOT EXISTS |INSERT OR IGNORE INTO verification_records )/, "Unauthenticated requests must not query protected records");
+      assert.match(sql, /^(CREATE (TABLE|INDEX) IF NOT EXISTS |ALTER TABLE graduate_contacts ADD COLUMN |INSERT OR IGNORE INTO verification_records )/, "Unauthenticated requests must not query protected records");
       return { bind() { return { async run() { return {}; } }; } };
     },
     async batch() { return []; },
@@ -38,6 +38,8 @@ test("redirects www to the canonical domain while retaining the URL", async () =
 test("protects administrator records and rejects form GET requests", async () => {
   const response = await request("/api/admin/records");
   assert.equal(response.status, 401);
+  const contact = await worker.fetch(new Request("https://eenstitu.com/api/admin/graduate-contact", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ slug: "x", name: "y", email: "z@ornek.com" }) }), env, context);
+  assert.equal(contact.status, 401);
   assert.match(response.headers.get("x-robots-tag"), /noindex/);
   const form = await request("/api/contact");
   assert.equal(form.status, 405);
@@ -273,4 +275,50 @@ test("certificate PDF: QR link opens the PDF, stays the same and follows edits",
   assert.equal((await send("/sertifika/AAAAAAAAAAAAAAAA")).status, 404);
   assert.equal((await send(`/sertifika/${ayse}`, { method: "POST" })).status, 405);
   db.close();
+});
+
+test("daily job: invites three days after the training, one reminder a week later, nothing for reviewers", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(":memory:");
+  const sent = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).startsWith("https://api.resend.com/")) { const body = JSON.parse(init.body); sent.push({ to: body.to[0], subject: body.subject }); return new Response("{}", { status: 200 }); }
+    return originalFetch(url, init);
+  };
+  const testEnv = { ...env, RESEND_API_KEY: "test-only", DB: {
+    prepare(sql) { let values=[]; return { bind(...args) { values=args; return this; }, async run() { return db.prepare(sql).run(...values); }, async first() { return db.prepare(sql).get(...values) ?? null; }, async all() { return { results: db.prepare(sql).all(...values) }; }, sql() { return [sql,values]; } }; },
+    async batch(statements) { return statements.map(s => { const [sql,args]=s.sql(); return db.prepare(sql).run(...args); }); },
+  } };
+  const DAY = 86400000;
+  const now = Date.now();
+  const day = (offset) => new Date(now + 3 * 3600000 + offset * DAY).toISOString().slice(0, 10);
+  try {
+    await worker.fetch(new Request("https://eenstitu.com/api/admin/session"), testEnv, context);
+    const record = (slug, end, people) => {
+      db.prepare("INSERT INTO verification_records (slug,title,graduates_json,created_at,updated_at) VALUES (?,?,?,?,?)").run(slug, "Hipnosomatik Eğitimi", JSON.stringify(people.map((p) => p[0])), now, now);
+      if (end) db.prepare("INSERT INTO training_dates VALUES (?,?,?,?)").run(slug, end, end, now);
+      people.forEach(([name, email, invitedAt, key]) => db.prepare("INSERT INTO graduate_contacts (slug,name_key,email,review_token,invited_at,created_at,updated_at) VALUES (?,?,?,?,?,?,?)").run(slug, key, email, `t-${key}`, invitedAt, now, now));
+    };
+    record("ended-4-days-ago", day(-4), [["Ayşe Kaya", "ayse@ornek.com", null, "ayse-kaya"]]);
+    record("ended-2-days-ago", day(-2), [["Banu Acar", "banu@ornek.com", null, "banu-acar"]]);
+    record("no-dates", null, [["Cem Er", "cem@ornek.com", null, "cem-er"]]);
+    record("invited-long-ago", day(-30), [["Deniz Su", "deniz@ornek.com", now - 8 * DAY, "deniz-su"], ["Ece Ak", "ece@ornek.com", now - 8 * DAY, "ece-ak"], ["Fatih Ok", "fatih@ornek.com", now - 3 * DAY, "fatih-ok"]]);
+    db.prepare("INSERT INTO graduate_reviews (slug,name_key,full_name,program,training,body,consent_at,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)").run("invited-long-ago", "ece-ak", "Ece Ak", "hipnosomatik", "Hipnosomatik Eğitimi", "x".repeat(50), now, now, now);
+
+    let job;
+    await worker.scheduled({}, testEnv, { waitUntil(promise) { job = promise; } });
+    await job;
+    assert.deepEqual(sent.map((m) => m.to).sort(), ["ayse@ornek.com", "deniz@ornek.com"]);
+    assert.match(sent.find((m) => m.to === "deniz@ornek.com").subject, /^Hatırlatma/);
+    assert.doesNotMatch(sent.find((m) => m.to === "ayse@ornek.com").subject, /Hatırlatma/);
+
+    // Running again the same day sends nothing new: one invitation and one reminder per person.
+    sent.length = 0;
+    await worker.scheduled({}, testEnv, { waitUntil(promise) { job = promise; } });
+    await job;
+    assert.deepEqual(sent, []);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

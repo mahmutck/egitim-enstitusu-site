@@ -38,3 +38,28 @@ test("the invite email is personal, links to the form and escapes names", () => 
   assert.doesNotMatch(html, /<b>Kaya<\/b>/);
   assert.match(text, /davet=abc/);
 });
+
+test("automatic invitations wait until three days after the training ends", async () => {
+  const { inviteCutoff, inviteDate, trainingFinished, istanbulDate } = await import("../app/reviews/shared.ts");
+  const now = Date.parse("2026-12-10T08:00:00Z"); // 11:00 in Istanbul
+  assert.equal(istanbulDate(now), "2026-12-10");
+  assert.equal(inviteDate("2026-12-07"), "2026-12-10");
+  // A training that ended on 7 December is due on the 10th; one ending on the 8th is not yet.
+  assert.ok("2026-12-07" <= inviteCutoff(now));
+  assert.ok(!("2026-12-08" <= inviteCutoff(now)));
+  assert.equal(trainingFinished("2026-12-10", now), false, "last training day is not finished yet");
+  assert.equal(trainingFinished("2026-12-09", now), true);
+  assert.equal(trainingFinished(null, now), true, "records without dates allow manual invites");
+  // Istanbul is UTC+3: 22:30 UTC on the 9th is already the 10th there.
+  assert.equal(istanbulDate(Date.parse("2026-12-09T22:30:00Z")), "2026-12-10");
+});
+
+test("the reminder email says it is a reminder and promises no further emails", async () => {
+  const { reviewInviteEmail } = await import("../app/reviews/shared.ts");
+  const first = reviewInviteEmail({ name: "Ayşe Kaya", training: "Hipnosomatik Eğitimi", url: "https://eenstitu.com/mezunlar/yorum?davet=x", origin: "https://eenstitu.com" });
+  const reminder = reviewInviteEmail({ name: "Ayşe Kaya", training: "Hipnosomatik Eğitimi", url: "https://eenstitu.com/mezunlar/yorum?davet=x", origin: "https://eenstitu.com", reminder: true });
+  assert.doesNotMatch(first.subject, /Hatırlatma/);
+  assert.match(reminder.subject, /^Hatırlatma: Ayşe/);
+  assert.match(reminder.html, /başka e-posta göndermeyeceğiz/);
+  assert.match(reminder.text, /hatırlatma/);
+});

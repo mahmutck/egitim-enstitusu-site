@@ -2,6 +2,7 @@
 
 import { useMemo, useState } from "react";
 import { displayName } from "./certificate-tools";
+import { INVITE_DELAY_DAYS, inviteDate as autoInviteDay, REMINDER_DELAY_DAYS, trainingFinished } from "../reviews/shared";
 import { CertificateSettings, DEFAULT_CERTIFICATE_SETTINGS, MAX_LINES, participantSerial, TrainingRange, usesTrainingRange } from "../certificates/settings";
 
 export type CertificateRecord = {
@@ -13,10 +14,25 @@ export type CertificateRecord = {
   certificate_links?: Record<string, string>;
   training_range?: TrainingRange | null;
   /** Email per participant (admin only), used for review invitations. */
-  contacts?: Record<string, { email: string; invited_at: number | null }>;
+  training_end?: string | null;
+  contacts?: Record<string, Contact>;
 };
 
+type Contact = { email: string; invited_at: number | null; reminded_at?: number | null; reviewed?: boolean };
+
 const inviteDate = (time: number) => new Date(time).toLocaleDateString("tr-TR", { day: "numeric", month: "long", year: "numeric" });
+const dayLabel = (isoDate: string) => inviteDate(Date.parse(`${isoDate}T12:00:00Z`));
+
+/** One line telling the admin where this person is in the invite → reminder → review flow. */
+function contactStatus(contact: Contact, trainingEnd: string | null | undefined) {
+  if (contact.reviewed) return "Yorum yazdı";
+  if (contact.invited_at) {
+    const reminder = contact.reminded_at ? ` · Hatırlatma: ${inviteDate(contact.reminded_at)}` : " · Yorum yazmazsa hatırlatma gidecek";
+    return `Davet: ${inviteDate(contact.invited_at)}${reminder}`;
+  }
+  if (trainingEnd) return `Davet ${dayLabel(autoInviteDay(trainingEnd))} tarihinde otomatik gidecek`;
+  return "Davet gönderilmedi (eğitim tarihi yok, otomatik gitmez)";
+}
 
 const certificateUrl = (token: string) => `/sertifika/${token}`;
 
@@ -30,7 +46,7 @@ export default function CertificateManager({ record, onChanged }: { record: Cert
   const graduates = useMemo(() => JSON.parse(record.graduates_json || "[]") as string[], [record.graduates_json]);
   const links = record.certificate_links || {};
   const [settings, setSettings] = useState<CertificateSettings>(() => initialSettings(record));
-  const [editing, setEditing] = useState<{ name: string; certificateName: string; serial: string } | null>(null);
+  const [editing, setEditing] = useState<{ name: string; certificateName: string; serial: string; email: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
@@ -62,6 +78,14 @@ export default function CertificateManager({ record, onChanged }: { record: Cert
 
   async function saveParticipant() {
     if (!editing) return;
+    const email = editing.email.trim().toLowerCase();
+    if (email !== (contacts[editing.name]?.email || "")) {
+      setBusy(true); setError(""); setMessage("");
+      const response = await fetch("/api/admin/graduate-contact", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ slug: record.slug, name: editing.name, email }) });
+      const data = await response.json().catch(() => ({})) as { ok?: boolean; message?: string };
+      setBusy(false);
+      if (!response.ok || !data.ok) { setError(data.message || "E-posta kaydedilemedi."); return; }
+    }
     const names = { ...settings.names }; const serials = { ...settings.serials };
     const certificateName = editing.certificateName.trim();
     if (certificateName && certificateName !== displayName(editing.name)) names[editing.name] = certificateName; else delete names[editing.name];
@@ -77,7 +101,9 @@ export default function CertificateManager({ record, onChanged }: { record: Cert
   const missingRange = usesTrainingRange(settings) && !record.training_range;
   const contacts = record.contacts || {};
   const withEmail = graduates.filter((name) => contacts[name]);
+  const missingEmail = graduates.length - withEmail.length;
   const notInvited = withEmail.filter((name) => !contacts[name].invited_at);
+  const finished = trainingFinished(record.training_end, Date.now());
 
   async function sendInvites(names: string[] | null) {
     const count = names ? names.length : notInvited.length;
@@ -109,8 +135,13 @@ export default function CertificateManager({ record, onChanged }: { record: Cert
       </header>
 
       <div className="review-invite-bar">
-        <p><b>Yorum daveti</b> {withEmail.length ? `${withEmail.length} katılımcının e-postası kayıtlı · ${notInvited.length} kişiye henüz gönderilmedi` : "Bu kayıtta e-posta yok. Kayıt formunda katılımcı adının yanına virgülle e-posta yazın."}</p>
-        {notInvited.length > 0 && <button type="button" className="button button-gold" disabled={busy} onClick={() => sendInvites(null)}>Davet gönder ({notInvited.length} kişi)</button>}
+        <p><b>Yorum daveti</b> {withEmail.length ? `${withEmail.length} katılımcının e-postası kayıtlı · ${notInvited.length} kişiye henüz gönderilmedi` : "Bu kayıtta e-posta yok. Kayıt formunda katılımcı adının yanına virgülle e-posta yazın."}
+          {missingEmail > 0 && <small className="review-invite-missing">{missingEmail} katılımcının e-postası eksik. Bu kişilere yorum daveti gidemez; listede adlarının yanındaki “E-posta ekle” ile tamamlayın.</small>}
+          <small className="review-invite-auto">{record.training_end
+            ? `Davetler eğitimin bitişinden ${INVITE_DELAY_DAYS} gün sonra (${dayLabel(autoInviteDay(record.training_end))}) otomatik gider; yorum yazmayanlara ${REMINDER_DELAY_DAYS} gün sonra tek bir hatırlatma gider.`
+            : "Bu kayıtta eğitim tarihi olmadığı için davetler otomatik gitmez; aşağıdaki düğmeyle elle gönderebilirsiniz."}</small>
+        </p>
+        {notInvited.length > 0 && finished && <button type="button" className="button button-gold" disabled={busy} onClick={() => sendInvites(null)}>Davet gönder ({notInvited.length} kişi)</button>}
       </div>
 
       {missingRange && <p className="admin-error">Bu kayıtta eğitim tarih aralığı yok; sertifikada tarih boş çıkar. Kayıt formunda Düzenle → Eğitim tarih aralığı.</p>}
@@ -129,22 +160,25 @@ export default function CertificateManager({ record, onChanged }: { record: Cert
               <div className="cert-person">
                 <b>{shownName}</b>
                 <small>{serial ? `Seri no: ${serial}` : "Seri no kaydedilince verilir"}{shownName !== displayName(name) ? ` · Listede: ${name}` : ""}</small>
-                {contacts[name] && <small className="cert-contact">{contacts[name].email} · {contacts[name].invited_at ? `Davet: ${inviteDate(contacts[name].invited_at!)}` : "Davet gönderilmedi"}</small>}
+                {contacts[name]
+                  ? <small className="cert-contact">{contacts[name].email} · {contactStatus(contacts[name], record.training_end)}</small>
+                  : <small className="cert-missing-email"><span aria-hidden="true">!</span> E-posta eksik: yorum daveti gönderilemez. <button type="button" onClick={() => setEditing({ name, certificateName: shownName, serial, email: "" })}>E-posta ekle</button></small>}
               </div>
               <div className="cert-actions">
                 {token ? <a href={certificateUrl(token)} target="_blank" rel="noreferrer">Görüntüle</a> : <span>Görüntüle</span>}
                 {token ? <a href={`${certificateUrl(token)}?indir=1`}>İndir</a> : <span>İndir</span>}
-                <button type="button" onClick={() => setEditing(isEditing ? null : { name, certificateName: shownName, serial })} aria-expanded={isEditing}>Düzenle</button>
+                <button type="button" onClick={() => setEditing(isEditing ? null : { name, certificateName: shownName, serial, email: contacts[name]?.email || "" })} aria-expanded={isEditing}>Düzenle</button>
               </div>
               {isEditing && editing && (
                 <div className="cert-edit">
                   <label>Sertifikadaki ad<input value={editing.certificateName} onChange={(event) => setEditing({ ...editing, certificateName: event.target.value })} /></label>
+                  <label>E-posta <small>Yorum daveti için</small><input type="email" value={editing.email} onChange={(event) => setEditing({ ...editing, email: event.target.value })} placeholder="ornek@eposta.com" autoComplete="off" /></label>
                   <label>Seri no<input value={editing.serial} onChange={(event) => setEditing({ ...editing, serial: event.target.value })} placeholder="Boş bırakılırsa sıradaki numara verilir" /></label>
                   <div className="cert-edit-actions">
                     <button type="button" className="button button-gold" onClick={saveParticipant} disabled={busy}>{busy ? "Kaydediliyor…" : "Kaydet"}</button>
                     <button type="button" className="admin-forgot" onClick={() => setEditing(null)}>Vazgeç</button>
                     {token && <button type="button" className="admin-forgot" onClick={() => copyLink(name)}>Linki kopyala</button>}
-                    {contacts[name] && <button type="button" className="admin-forgot" disabled={busy} onClick={() => sendInvites([name])}>{contacts[name].invited_at ? "Daveti yeniden gönder" : "Yorum daveti gönder"}</button>}
+                    {contacts[name] && finished && <button type="button" className="admin-forgot" disabled={busy} onClick={() => sendInvites([name])}>{contacts[name].invited_at ? "Daveti yeniden gönder" : "Yorum daveti gönder"}</button>}
                   </div>
                   <small>Ad düzeltmesi sadece sertifikayı değiştirir; karekod ve link aynı kalır.</small>
                 </div>

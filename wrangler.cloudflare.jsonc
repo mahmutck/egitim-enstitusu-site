@@ -8,6 +8,10 @@
     "nodejs_compat"
   ],
   "workers_dev": true,
+  "triggers": {
+    // Daily at 07:00 UTC (10:00 Istanbul): automatic review invitations and reminders.
+    "crons": ["0 7 * * *"]
+  },
   "observability": {
     "enabled": true
   },
