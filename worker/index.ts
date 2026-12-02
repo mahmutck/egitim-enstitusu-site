@@ -4,6 +4,11 @@ import handler from "vinext/server/app-router-entry";
 import { applyTrainingRange, assignMissingSerials, CertificateSettings, DEFAULT_CERTIFICATE_SETTINGS, formatTrainingRange, isIsoDate, parseCertificateSettings, participantSerial, recordGroupNumber, sanitizeCertificateSettings } from "../app/certificates/settings";
 import { BASE_PDF_PATH, buildCertificatePdf } from "./certificate-pdf";
 import { certificateKey } from "../app/certificates/key";
+import { handleAdminRegistrations, handleAdminTrainings, handleCurrentTraining, handleRegister, paidParticipants, REGISTRATION_TABLES, setTrainingRecord } from "./registrations";
+import { handlePaymentCallback } from "./payments";
+import { NEWSLETTER_ENABLED } from "../app/newsletter/shared";
+import { handleAdminNewsletter, handleManage, handleOneClickUnsubscribe, handleSubscribe, NEWSLETTER_TABLES, runNewsletterQueue } from "./newsletter";
+import { formatDateRange } from "../app/registration/shared";
 import { INVITE_DELAY_DAYS, inviteCutoff, inviteDate, isEmail, NameDisplay, normalizeSerial, PROGRAM_LABELS, programOf, publicName, reminderCutoff, REVIEW_MAX, REVIEW_MIN, reviewInviteEmail, splitParticipantLine, surnameMatches, trainingFinished } from "../app/reviews/shared";
 
 interface Env {
@@ -96,6 +101,8 @@ async function ensureAdminDb(env: Env) {
     env.DB.prepare("CREATE TABLE IF NOT EXISTS graduate_contacts (slug TEXT NOT NULL, name_key TEXT NOT NULL, email TEXT NOT NULL, review_token TEXT NOT NULL UNIQUE, invited_at INTEGER, reminded_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (slug, name_key))"),
     env.DB.prepare("CREATE TABLE IF NOT EXISTS graduate_reviews (id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT NOT NULL, name_key TEXT NOT NULL, full_name TEXT NOT NULL, name_display TEXT NOT NULL DEFAULT 'initial', program TEXT NOT NULL, training TEXT NOT NULL, year TEXT, profession TEXT, city TEXT, body TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', featured INTEGER NOT NULL DEFAULT 0, consent_at INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE (slug, name_key))"),
     env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_graduate_reviews_status ON graduate_reviews(status)"),
+    ...REGISTRATION_TABLES.map((sql) => env.DB.prepare(sql)),
+    ...NEWSLETTER_TABLES.map((sql) => env.DB.prepare(sql)),
   ]);
   // Columns added after the table first shipped; ALTER fails harmlessly once the column exists.
   if (!contactColumnsReady) {
@@ -576,6 +583,33 @@ async function runReviewInviteJob(env:Env, now=Date.now()) {
   return summary;
 }
 
+/**
+ * Turns a training's paid registrations into a certificate record (or adds them to the one created
+ * before), with the training dates and each participant's email. From then on the certificate list,
+ * the automatic review invitations and the reminders work for them without retyping anything.
+ */
+async function handleRegistrationExport(request:Request, env:Env) {
+  const data=await request.json().catch(()=>null) as {trainingId?:number}|null;
+  const {training,participants}=await paidParticipants(env,Number(data?.trainingId));
+  if(!training) return jsonError("Eğitim bulunamadı.",404);
+  if(!participants.length) return jsonError("Ödemesi alınmış kayıt yok. Önce ödemesi gelen kayıtları \"Ödeme alındı\" olarak işaretleyin.");
+  const now=Date.now();
+  let slug=training.record_slug||slugify(`${training.title}-${training.start_date}`);
+  const existing=await env.DB.prepare("SELECT graduates_json FROM verification_records WHERE slug=?").bind(slug).first<{graduates_json:string}>();
+  if(existing && !training.record_slug) slug=`${slug}-${now.toString(36).slice(-4)}`;
+  const current=training.record_slug&&existing?parseGraduates(existing.graduates_json):[];
+  const known=new Set(current.map(name=>certificateKey(name)));
+  const added=participants.filter(p=>!known.has(certificateKey(p.full_name)));
+  const graduates=[...current,...added.map(p=>p.full_name)];
+  const title=`${training.title} · ${formatDateRange(training.start_date,training.end_date)}`;
+  await env.DB.prepare("INSERT INTO verification_records (slug,title,subtitle,graduates_json,created_at,updated_at) VALUES (?,?,?,?,?,?) ON CONFLICT(slug) DO UPDATE SET graduates_json=excluded.graduates_json,updated_at=excluded.updated_at").bind(slug,title,"Eğitimi başarı ile tamamlayanlar",JSON.stringify(graduates),now,now).run();
+  await env.DB.prepare("INSERT INTO training_dates (slug,start_date,end_date,updated_at) VALUES (?,?,?,?) ON CONFLICT(slug) DO UPDATE SET start_date=excluded.start_date,end_date=excluded.end_date,updated_at=excluded.updated_at").bind(slug,training.start_date,training.end_date,now).run();
+  const statements=participants.map(p=>contactStatement(env,slug,certificateKey(p.full_name),p.email,now));
+  if(statements.length) await env.DB.batch(statements);
+  await setTrainingRecord(env,training.id,slug);
+  return Response.json({ok:true,slug,added:added.length,total:graduates.length});
+}
+
 function withSecurityHeaders(response: Response) {
   const headers = new Headers(response.headers);
   headers.set("X-Content-Type-Options", "nosniff");
@@ -616,6 +650,9 @@ function sitemapXml() {
     ["/iletisim", "monthly", "0.7"],
     ["/instagram", "weekly", "0.6"],
     ["/mezunlar", "weekly", "0.7"],
+    ["/kayit", "weekly", "0.8"],
+    ["/katilim-sozlesmesi", "yearly", "0.3"],
+    ["/kvkk-aydinlatma", "yearly", "0.3"],
   ];
   const urls = pages.map(([path, changefreq, priority]) => `<url><loc>https://eenstitu.com${path}</loc><lastmod>${lastmod}</lastmod><changefreq>${changefreq}</changefreq><priority>${priority}</priority></url>`).join("");
   return new Response(`<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${urls}</urlset>`, {
@@ -630,8 +667,14 @@ function sitemapXml() {
 // const imageConfig: ImageConfig = { dangerouslyAllowSVG: true };
 
 const worker = {
-  async scheduled(_controller: unknown, env: Env, ctx: ExecutionContext) {
-    ctx.waitUntil(runReviewInviteJob(env));
+  async scheduled(controller: { cron?: string }, env: Env, ctx: ExecutionContext) {
+    // "0 7 * * *": daily review invitations. "*/15 * * * *": newsletter send queue.
+    const daily = !controller?.cron || controller.cron === "0 7 * * *";
+    ctx.waitUntil((async () => {
+      await ensureAdminDb(env);
+      if (daily) await runReviewInviteJob(env);
+      if (NEWSLETTER_ENABLED) await runNewsletterQueue(env);
+    })());
   },
 
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
@@ -670,6 +713,37 @@ const worker = {
       response = ["GET", "POST"].includes(request.method) ? await handleAdminReviews(request, env) : new Response("Method Not Allowed", { status: 405, headers:{Allow:"GET, POST"} });
     } else if (url.pathname === "/api/admin/graduate-contact") {
       response = request.method === "POST" ? await handleGraduateContact(request, env) : new Response("Method Not Allowed", { status: 405, headers:{Allow:"POST"} });
+    } else if (url.pathname === "/api/training/current") {
+      await ensureAdminDb(env);
+      response = request.method === "GET" ? await handleCurrentTraining(env) : new Response("Method Not Allowed", { status: 405, headers:{Allow:"GET"} });
+    } else if (url.pathname === "/api/registrations") {
+      if (request.method !== "POST") response = new Response("Method Not Allowed", { status: 405, headers:{Allow:"POST"} });
+      else if (!validOrigin(request)) response = jsonError("Geçersiz istek kaynağı.", 403);
+      else { await ensureAdminDb(env); response = await handleRegister(request, env); }
+    } else if (url.pathname.startsWith("/api/payments/callback/")) {
+      response = await handlePaymentCallback(request, url.pathname.split("/").pop() || "");
+    } else if (!NEWSLETTER_ENABLED && (url.pathname.startsWith("/api/subscribe") || url.pathname === "/api/admin/newsletter")) {
+      response = jsonError("Bulunamadı.", 404);
+    } else if (url.pathname === "/api/subscribe" || url.pathname === "/api/subscribe/manage") {
+      if (request.method !== "POST") response = new Response("Method Not Allowed", { status: 405, headers:{Allow:"POST"} });
+      else if (!validOrigin(request)) response = jsonError("Geçersiz istek kaynağı.", 403);
+      else { await ensureAdminDb(env); response = url.pathname === "/api/subscribe" ? await handleSubscribe(request, env) : await handleManage(request, env); }
+    } else if (url.pathname === "/api/subscribe/unsubscribe") {
+      // Email clients POST here for one-click unsubscribe; a plain visit is sent to the page.
+      if (request.method === "POST") { await ensureAdminDb(env); response = await handleOneClickUnsubscribe(request, env); }
+      else response = Response.redirect(`${url.origin}/abonelik?cik=${encodeURIComponent(url.searchParams.get("t") || "")}`, 302);
+    } else if (url.pathname === "/api/admin/newsletter") {
+      const admin = await authenticatedEmail(request, env);
+      if (!admin) response = jsonError("Oturum gerekli.", 401);
+      else if (request.method === "POST" && !validOrigin(request)) response = jsonError("Geçersiz istek kaynağı.", 403);
+      else response = ["GET", "POST"].includes(request.method) ? await handleAdminNewsletter(request, env, admin) : new Response("Method Not Allowed", { status: 405 });
+    } else if (url.pathname === "/api/admin/trainings" || url.pathname === "/api/admin/registrations" || url.pathname === "/api/admin/registrations/export") {
+      const admin = await authenticatedEmail(request, env);
+      if (!admin) response = jsonError("Oturum gerekli.", 401);
+      else if (!["GET", "POST"].includes(request.method) || (request.method === "POST" && !validOrigin(request))) response = jsonError("Geçersiz istek.", 400);
+      else if (url.pathname === "/api/admin/trainings") response = await handleAdminTrainings(request, env);
+      else if (url.pathname === "/api/admin/registrations") response = await handleAdminRegistrations(request, env);
+      else response = request.method === "POST" ? await handleRegistrationExport(request, env) : new Response("Method Not Allowed", { status: 405 });
     } else if (url.pathname === "/api/admin/review-invites") {
       response = request.method === "POST" ? await handleReviewInvites(request, env) : new Response("Method Not Allowed", { status: 405, headers:{Allow:"POST"} });
     } else if (url.pathname === "/api/verification") {

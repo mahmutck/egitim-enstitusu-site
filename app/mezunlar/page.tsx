@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import SubpageHeader from "../components/SubpageHeader";
 import { ArrowIcon } from "../components/ProgramArtwork";
 import ReviewsWall from "./ReviewsWall";
+import SubscribeForm from "../components/SubscribeForm";
 
 export const metadata: Metadata = {
   title: "Mezunlarımız anlatıyor | Eğitim Enstitüsü",
@@ -20,6 +21,7 @@ export default function GraduatesPage() {
         <a className="button button-gold" href="/mezunlar/yorum">Mezunuz, yorum yazmak istiyorum <ArrowIcon /></a>
       </section>
       <ReviewsWall />
+      <SubscribeForm source="mezunlar" tone="light" />
       <footer className="subpage-footer"><p>© 2026 Psikolojik Araştırmalar Enstitüsü. Tüm Hakları Saklıdır.</p></footer>
     </main>
   );

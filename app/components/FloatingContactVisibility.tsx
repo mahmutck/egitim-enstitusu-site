@@ -3,7 +3,7 @@
 import { usePathname } from "next/navigation";
 import FloatingContact from "./FloatingContact";
 
-const publicPaths = new Set(["/", "/iletisim", "/instagram", "/programlar", "/mezunlar", "/whatsapp"]);
+const publicPaths = new Set(["/", "/iletisim", "/instagram", "/programlar", "/mezunlar", "/whatsapp", "/kayit", "/katilim-sozlesmesi", "/kvkk-aydinlatma"]);
 
 export default function FloatingContactVisibility() {
   const pathname = usePathname();

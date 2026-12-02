@@ -6,6 +6,7 @@ import "@fontsource-variable/instrument-sans/index.css";
 import "./globals.css";
 import frauncesLatin from "@fontsource-variable/fraunces/files/fraunces-latin-full-normal.woff2?url";
 import frauncesLatinExt from "@fontsource-variable/fraunces/files/fraunces-latin-ext-full-normal.woff2?url";
+import RegistrationPromo from "./components/RegistrationPromo";
 import FloatingContactVisibility from "./components/FloatingContactVisibility";
 
 const organizationSchema = {
@@ -68,5 +69,5 @@ export const metadata: Metadata = {
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
   // Preload the display serif so the hero headline does not shift when the font arrives.
   for (const href of [frauncesLatin, frauncesLatinExt]) preload(href, { as: "font", type: "font/woff2", crossOrigin: "" });
-  return <html lang="tr"><body><script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(organizationSchema) }} />{children}<FloatingContactVisibility /></body></html>;
+  return <html lang="tr"><body><script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(organizationSchema) }} />{children}<FloatingContactVisibility /><RegistrationPromo /></body></html>;
 }

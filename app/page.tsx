@@ -8,6 +8,7 @@ import CountUp from "./components/CountUp";
 import CertificateSpecimen from "./components/CertificateSpecimen";
 import ReviewBand from "./components/ReviewBand";
 import useScrollEffects from "./components/useScrollEffects";
+import SubscribeForm from "./components/SubscribeForm";
 
 type Language = "tr" | "en";
 
@@ -610,6 +611,8 @@ export default function Home() {
           {formMessage && <p className={`form-message ${formStatus}`} role="status">{formMessage}</p>}
         </form>
       </section>
+
+      {language === "tr" && <SubscribeForm source="anasayfa" />}
 
       <section className="privacy-section">
         <details>

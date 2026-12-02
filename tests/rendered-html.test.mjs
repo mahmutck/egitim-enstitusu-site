@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 const { default: worker } = await import("../dist/server/index.js");
+const { NEWSLETTER_ENABLED } = await import("../app/newsletter/shared.ts");
 const env = {
   ASSETS: { fetch: async () => new Response("Not found", { status: 404 }) },
   DB: {
@@ -318,6 +319,193 @@ test("daily job: invites three days after the training, one reminder a week late
     await worker.scheduled({}, testEnv, { waitUntil(promise) { job = promise; } });
     await job;
     assert.deepEqual(sent, []);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("registration: current training, form, duplicate, capacity, payment and certificate export", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(":memory:");
+  const sent = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).startsWith("https://api.resend.com/")) { const body = JSON.parse(init.body); sent.push({ to: body.to[0], subject: body.subject, html: body.html }); return new Response("{}", { status: 200 }); }
+    return originalFetch(url, init);
+  };
+  const secret = "test-only-not-a-production-secret";
+  const testEnv = { ...env, RESEND_API_KEY: "test-only", SESSION_SECRET: secret, DB: {
+    prepare(sql) { let values=[]; return { bind(...args) { values=args; return this; }, async run() { return db.prepare(sql).run(...values); }, async first() { return db.prepare(sql).get(...values) ?? null; }, async all() { return { results: db.prepare(sql).all(...values) }; }, sql() { return [sql,values]; } }; },
+    async batch(statements) { return statements.map(s => { const [sql,args]=s.sql(); return db.prepare(sql).run(...args); }); },
+  } };
+  const sessionId = "registration-test-session";
+  const signature = Buffer.from(await crypto.subtle.sign("HMAC", await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]), new TextEncoder().encode(sessionId))).toString("base64url");
+  const cookie = `eenstitu_admin=${sessionId}.${signature}`;
+  const call = async (path, body, admin = false) => {
+    const response = await worker.fetch(new Request(`https://eenstitu.com${path}`, { method: body ? "POST" : "GET", headers: { "Content-Type": "application/json", Origin: "https://eenstitu.com", "CF-Connecting-IP": `10.0.0.${Math.floor(Math.random() * 250)}`, ...(admin ? { Cookie: cookie } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) }), testEnv, context);
+    return { status: response.status, data: await response.json() };
+  };
+  try {
+    assert.deepEqual((await call("/api/training/current")).data, { ok: true, training: null });
+    db.prepare("INSERT INTO admin_sessions VALUES (?,?,?)").run(sessionId, "info@eenstitu.com", Date.now() + 60000);
+    assert.equal((await call("/api/admin/trainings", { action: "save", program: "hipnosomatik", startDate: "2027-01-10", endDate: "2027-01-12", price: 12500 })).status, 401, "only admins can create trainings");
+    assert.equal((await call("/api/admin/trainings", { action: "save", program: "hipnosomatik", startDate: "2027-01-10", endDate: "2027-01-12", price: 12500 }, true)).status, 200);
+    const created = (await call("/api/admin/trainings", null, true)).data.trainings;
+    // The first call above had no cookie and was rejected; only one training exists.
+    assert.equal(created.length, 1);
+    assert.equal(created[0].active, 1, "the first training becomes the current one automatically");
+    await call("/api/admin/trainings", { action: "save", id: created[0].id, program: "hipnosomatik", title: "22. Grup Hipnosomatik", startDate: "2027-01-10", endDate: "2027-01-12", price: 12500, capacity: 2, location: "Kağıthane" }, true);
+    await call("/api/admin/trainings", { action: "bank", bankName: "Örnek Bank", accountName: "Eğitim Enstitüsü Ltd. Şti.", iban: "TR33 0006 1005 1978 6457 8413 26" }, true);
+
+    const current = (await call("/api/training/current")).data.training;
+    assert.equal(current.title, "22. Grup Hipnosomatik");
+    assert.equal(current.dateLabel, "10–12 Ocak 2027");
+    assert.equal(current.open, true);
+
+    const form = { training: current.slug, fullName: "Ayşe Kaya", email: "ayse@ornek.com", phone: "0532 111 22 33", birthYear: 1990, termsAccepted: true, privacyRead: true, declaration: true, mediaConsent: true };
+    const first = await call("/api/registrations", form);
+    assert.equal(first.status, 200);
+    assert.equal(first.data.reference, "HS-0001");
+    assert.equal(first.data.payment.bank.iban, "TR330006100519786457841326");
+    assert.ok(sent.some((m) => m.to === "ayse@ornek.com" && m.html.includes("HS-0001")), "registrant gets the transfer details");
+    assert.ok(sent.some((m) => m.to === "info@eenstitu.com" && /Yeni kayıt/.test(m.subject)), "the institute is notified");
+
+    const again = await call("/api/registrations", { ...form, fullName: "Ayşe Kaya Yılmaz" });
+    assert.equal(again.data.duplicate, true, "the same email does not create a second registration");
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM registrations").get().n, 1);
+
+    assert.equal((await call("/api/registrations", { ...form, termsAccepted: false, email: "x@ornek.com" })).status, 400);
+    assert.equal((await call("/api/registrations", { ...form, training: "eski-egitim", email: "x@ornek.com" })).status, 409);
+    assert.equal((await call("/api/registrations", { ...form, fullName: "Banu Acar", email: "banu@ornek.com" })).status, 200);
+    const full = await call("/api/registrations", { ...form, fullName: "Cem Er", email: "cem@ornek.com" });
+    assert.equal(full.status, 409, "capacity of two is enforced");
+    assert.equal((await call("/api/training/current")).data.training.full, true);
+
+    const list = (await call(`/api/admin/registrations?training=${created[0].id}`, null, true)).data.registrations;
+    assert.equal(list.length, 2);
+    const ayse = list.find((r) => r.email === "ayse@ornek.com");
+    assert.equal(ayse.media_consent, 1);
+    assert.equal(ayse.terms_version, "2026-12-v1");
+    assert.equal((await call("/api/admin/registrations/export", { trainingId: created[0].id }, true)).status, 400, "nothing to export before payments");
+
+    sent.length = 0;
+    const paid = await call("/api/admin/registrations", { id: ayse.id, action: "paid" }, true);
+    assert.equal(paid.data.emailSent, true);
+    assert.ok(sent.some((m) => m.to === "ayse@ornek.com" && /kesinleşti/.test(m.subject)));
+
+    const exported = await call("/api/admin/registrations/export", { trainingId: created[0].id }, true);
+    assert.equal(exported.status, 200);
+    assert.equal(exported.data.added, 1);
+    const record = db.prepare("SELECT * FROM verification_records WHERE slug=?").get(exported.data.slug);
+    assert.deepEqual(JSON.parse(record.graduates_json), ["Ayşe Kaya"]);
+    assert.equal(db.prepare("SELECT end_date FROM training_dates WHERE slug=?").get(exported.data.slug).end_date, "2027-01-12");
+    assert.equal(db.prepare("SELECT email FROM graduate_contacts WHERE slug=?").get(exported.data.slug).email, "ayse@ornek.com", "email is ready for the automatic review invitation");
+
+    // Exporting again after another payment adds only the new person to the same record.
+    const banu = list.find((r) => r.email === "banu@ornek.com");
+    await call("/api/admin/registrations", { id: banu.id, action: "paid" }, true);
+    const second = await call("/api/admin/registrations/export", { trainingId: created[0].id }, true);
+    assert.equal(second.data.slug, exported.data.slug);
+    assert.equal(second.data.added, 1);
+    assert.equal(second.data.total, 2);
+
+    assert.equal((await call("/api/admin/registrations", null)).status, 401, "registrations are private");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("newsletter: double opt-in, automatic announcement after an hour, topics, unsubscribe", { skip: !NEWSLETTER_ENABLED && "newsletter is switched off (NEWSLETTER_ENABLED)" }, async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(":memory:");
+  const single = []; const batches = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (String(url) === "https://api.resend.com/emails/batch") { batches.push(JSON.parse(init.body)); return new Response("{}", { status: 200 }); }
+    if (String(url).startsWith("https://api.resend.com/")) { single.push(JSON.parse(init.body)); return new Response("{}", { status: 200 }); }
+    return originalFetch(url, init);
+  };
+  const secret = "test-only-not-a-production-secret";
+  const testEnv = { ...env, RESEND_API_KEY: "test-only", SESSION_SECRET: secret, DB: {
+    prepare(sql) { let values=[]; return { bind(...args) { values=args; return this; }, async run() { return db.prepare(sql).run(...values); }, async first() { return db.prepare(sql).get(...values) ?? null; }, async all() { return { results: db.prepare(sql).all(...values) }; }, sql() { return [sql,values]; } }; },
+    async batch(statements) { return statements.map(s => { const [sql,args]=s.sql(); return db.prepare(sql).run(...args); }); },
+  } };
+  const sessionId = "newsletter-test-session";
+  const signature = Buffer.from(await crypto.subtle.sign("HMAC", await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]), new TextEncoder().encode(sessionId))).toString("base64url");
+  let ip = 0;
+  const call = async (path, body, admin = false) => {
+    const response = await worker.fetch(new Request(`https://eenstitu.com${path}`, { method: body ? "POST" : "GET", headers: { "Content-Type": "application/json", Origin: "https://eenstitu.com", "CF-Connecting-IP": `10.1.0.${ip++}`, ...(admin ? { Cookie: `eenstitu_admin=${sessionId}.${signature}` } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) }), testEnv, context);
+    return { status: response.status, data: await response.json().catch(() => null) };
+  };
+  const queue = async () => { let job; await worker.scheduled({ cron: "*/15 * * * *" }, testEnv, { waitUntil(p) { job = p; } }); await job; };
+  try {
+    await call("/api/training/current");
+    db.prepare("INSERT INTO admin_sessions VALUES (?,?,?)").run(sessionId, "info@eenstitu.com", Date.now() + 60000);
+
+    // Subscribing needs consent and a confirmation click.
+    assert.equal((await call("/api/subscribe", { email: "ayse@ornek.com", topics: ["hipnosomatik"] })).status, 400, "consent is required");
+    assert.equal((await call("/api/subscribe", { email: "ayse@ornek.com", topics: ["hipnosomatik"], consent: true, source: "anasayfa" })).status, 200);
+    assert.equal(db.prepare("SELECT status FROM subscribers WHERE email='ayse@ornek.com'").get().status, "pending");
+    const confirmMail = single.find((m) => m.to[0] === "ayse@ornek.com");
+    assert.match(confirmMail.subject, /onaylayın/);
+    const token = confirmMail.html.match(/abonelik\?onay=([^"&]+)/)[1];
+    assert.equal((await call("/api/subscribe/manage", { token, action: "confirm" })).data.subscriber.status, "active");
+    await call("/api/subscribe", { email: "bio@ornek.com", topics: ["biosomatik"], consent: true });
+    db.prepare("UPDATE subscribers SET status='active' WHERE email='bio@ornek.com'").run();
+    await call("/api/subscribe", { email: "hepsi@ornek.com", consent: true });
+    db.prepare("UPDATE subscribers SET status='active' WHERE email='hepsi@ornek.com'").run();
+    await call("/api/subscribe", { email: "bekleyen@ornek.com", consent: true }); // never confirms
+
+    // Adding the first training puts it on the agenda and schedules the announcement an hour later.
+    const created = await call("/api/admin/trainings", { action: "save", program: "hipnosomatik", title: "22. Grup Hipnosomatik", startDate: "2099-01-10", endDate: "2099-01-12", price: 12500 }, true);
+    assert.ok(created.data.announcement, "announcement scheduled");
+    const campaign = db.prepare("SELECT * FROM campaigns").get();
+    assert.equal(campaign.status, "scheduled");
+    assert.ok(campaign.send_at - Date.now() > 55 * 60 * 1000, "waits about an hour");
+    await queue();
+    assert.equal(batches.length, 0, "nothing is sent before the hour has passed");
+
+    // Re-activating the same training does not schedule a second announcement.
+    await call("/api/admin/trainings", { action: "activate", id: created.data.id }, true);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM campaigns").get().n, 1);
+
+    db.prepare("UPDATE campaigns SET send_at=?").run(Date.now() - 1000);
+    await queue();
+    const recipients = batches.flat().map((m) => m.to[0]).sort();
+    assert.deepEqual(recipients, ["ayse@ornek.com", "hepsi@ornek.com"], "only confirmed subscribers interested in Hipnosomatik (or everything)");
+    assert.match(batches[0][0].subject, /Kayıtlar açıldı: 22\. Grup Hipnosomatik/);
+    assert.ok(batches[0][0].headers["List-Unsubscribe"]);
+    assert.equal(db.prepare("SELECT status, sent_count FROM campaigns").get().status, "sent");
+    await queue();
+    assert.equal(batches.length, 1, "each subscriber gets the announcement once");
+
+    // One-click unsubscribe from the email header.
+    const unsub = await worker.fetch(new Request(`https://eenstitu.com/api/subscribe/unsubscribe?t=${token}`, { method: "POST", body: "List-Unsubscribe=One-Click" }), testEnv, context);
+    assert.equal(unsub.status, 200);
+    assert.equal(db.prepare("SELECT status FROM subscribers WHERE email='ayse@ornek.com'").get().status, "unsubscribed");
+
+    // A manual announcement to everyone skips the unsubscribed and unconfirmed addresses.
+    assert.equal((await call("/api/admin/newsletter", { action: "send", subject: "Atölye programı", body: "Merhaba\n\nYeni atölyeler." }, true)).status, 200);
+    await queue();
+    assert.deepEqual(batches[1].map((m) => m.to[0]).sort(), ["bio@ornek.com", "hepsi@ornek.com"]);
+
+    // A training taken off the agenda before the hour passes is not announced.
+    const second = await call("/api/admin/trainings", { action: "save", program: "biosomatik", startDate: "2099-03-01", endDate: "2099-03-02", price: 9000 }, true);
+    await call("/api/admin/trainings", { action: "activate", id: second.data.id }, true);
+    await call("/api/admin/trainings", { action: "activate", id: 0 }, true);
+    db.prepare("UPDATE campaigns SET send_at=? WHERE training_id=?").run(Date.now() - 1000, second.data.id);
+    await queue();
+    assert.equal(batches.length, 2);
+    assert.equal(db.prepare("SELECT status FROM campaigns WHERE training_id=?").get(second.data.id).status, "cancelled");
+
+    // Ticking the announcements box on the registration form subscribes directly.
+    await call("/api/admin/trainings", { action: "activate", id: created.data.id }, true);
+    const current = (await call("/api/training/current")).data.training;
+    await call("/api/registrations", { training: current.slug, fullName: "Kayıt Olan", email: "kayit@ornek.com", phone: "05321112233", birthYear: 1990, termsAccepted: true, privacyRead: true, declaration: true, marketingConsent: true });
+    const fromRegistration = db.prepare("SELECT status, source, topics FROM subscribers WHERE email='kayit@ornek.com'").get();
+    assert.equal(fromRegistration.status, "active");
+    assert.equal(fromRegistration.source, "kayit");
+    assert.equal((await call("/api/admin/newsletter", null)).status, 401, "subscriber list is private");
   } finally {
     globalThis.fetch = originalFetch;
   }
