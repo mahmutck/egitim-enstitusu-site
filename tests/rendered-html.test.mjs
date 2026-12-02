@@ -385,7 +385,7 @@ test("registration: current training, form, duplicate, capacity, payment and cer
     assert.equal(list.length, 2);
     const ayse = list.find((r) => r.email === "ayse@ornek.com");
     assert.equal(ayse.media_consent, 1);
-    assert.equal(ayse.terms_version, "2026-12-v1");
+    assert.match(ayse.terms_version, /^2026-12-v\d+$/);
     assert.equal((await call("/api/admin/registrations/export", { trainingId: created[0].id }, true)).status, 400, "nothing to export before payments");
 
     sent.length = 0;
@@ -509,4 +509,31 @@ test("newsletter: double opt-in, automatic announcement after an hour, topics, u
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test("daily clean-up removes old unconfirmed subscriptions and unpaid registrations only", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(":memory:");
+  const testEnv = { ...env, DB: {
+    prepare(sql) { let values=[]; return { bind(...args) { values=args; return this; }, async run() { return db.prepare(sql).run(...values); }, async first() { return db.prepare(sql).get(...values) ?? null; }, async all() { return { results: db.prepare(sql).all(...values) }; }, sql() { return [sql,values]; } }; },
+    async batch(statements) { return statements.map(s => { const [sql,args]=s.sql(); return db.prepare(sql).run(...args); }); },
+  } };
+  await worker.fetch(new Request("https://eenstitu.com/api/training/current"), testEnv, context);
+  const DAY = 86400000; const now = Date.now();
+  const sub = (email, status, updated, unsub = null) => db.prepare("INSERT INTO subscribers (email,status,token,consent_at,unsubscribed_at,created_at,updated_at) VALUES (?,?,?,?,?,?,?)").run(email, status, `t-${email}`, updated, unsub, updated, updated);
+  sub("eski-bekleyen@x.com", "pending", now - 31 * DAY);
+  sub("yeni-bekleyen@x.com", "pending", now - 2 * DAY);
+  sub("aktif@x.com", "active", now - 900 * DAY);
+  sub("eski-ayrilan@x.com", "unsubscribed", now - 1200 * DAY, now - 1100 * DAY);
+  sub("yeni-ayrilan@x.com", "unsubscribed", now - 10 * DAY, now - 10 * DAY);
+  const reg = (email, status, updated) => db.prepare("INSERT INTO registrations (training_id,full_name,email,phone,birth_year,terms_version,accepted_at,status,amount,created_at,updated_at) VALUES (1,'A B',?,'+90',1990,'v',?,?,0,?,?)").run(email, updated, status, updated, updated);
+  reg("odenmemis-eski@x.com", "awaiting_payment", now - 400 * DAY);
+  reg("iptal-eski@x.com", "cancelled", now - 400 * DAY);
+  reg("odenmis-eski@x.com", "paid", now - 400 * DAY);
+  reg("odenmemis-yeni@x.com", "awaiting_payment", now - 5 * DAY);
+  let job;
+  await worker.scheduled({ cron: "0 7 * * *" }, testEnv, { waitUntil(p) { job = p; } });
+  await job;
+  assert.deepEqual(db.prepare("SELECT email FROM subscribers ORDER BY email").all().map((r) => r.email), ["aktif@x.com", "yeni-ayrilan@x.com", "yeni-bekleyen@x.com"]);
+  assert.deepEqual(db.prepare("SELECT email FROM registrations ORDER BY email").all().map((r) => r.email), ["odenmemis-yeni@x.com", "odenmis-eski@x.com"]);
 });

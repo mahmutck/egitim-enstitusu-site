@@ -11,7 +11,7 @@ import { emailShell, escapeHtml, formatPrice, PROGRAM_NAMES, trainingBox, type E
  * section, subscriptions from the registration form and automatic announcements stay inactive.
  * Registrants' announcement consent is still stored in `registrations.marketing_consent`.
  */
-export const NEWSLETTER_ENABLED = false;
+export const NEWSLETTER_ENABLED = true;
 
 export type Topic = Exclude<TrainingProgram, "diger">;
 export const TOPICS: Record<Topic, string> = {

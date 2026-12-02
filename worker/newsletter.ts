@@ -226,6 +226,20 @@ export async function runNewsletterQueue(env: NewsletterEnv, now = Date.now()) {
   return summary;
 }
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Daily retention clean-up promised in the privacy notice: unconfirmed subscriptions after 30 days,
+ * unsubscribe records after 3 years, unpaid or cancelled registrations after 1 year.
+ */
+export async function runRetentionCleanup(env: NewsletterEnv, now = Date.now()) {
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM campaign_deliveries WHERE subscriber_id IN (SELECT id FROM subscribers WHERE (status='pending' AND updated_at<?) OR (status='unsubscribed' AND unsubscribed_at<?))").bind(now - 30 * DAY_MS, now - 3 * 365 * DAY_MS),
+    env.DB.prepare("DELETE FROM subscribers WHERE (status='pending' AND updated_at<?) OR (status='unsubscribed' AND unsubscribed_at<?)").bind(now - 30 * DAY_MS, now - 3 * 365 * DAY_MS),
+    env.DB.prepare("DELETE FROM registrations WHERE status!='paid' AND updated_at<?").bind(now - 365 * DAY_MS),
+  ]);
+}
+
 /** GET/POST /api/admin/newsletter: subscribers, scheduled/sent announcements, manual announcements. */
 export async function handleAdminNewsletter(request: Request, env: NewsletterEnv, adminEmail: string) {
   if (request.method === "GET") {

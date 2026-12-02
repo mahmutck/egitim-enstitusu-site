@@ -104,8 +104,11 @@ const ALL_PRIVACY_SECTIONS: LegalSection[] = [
   {
     title: "E-posta duyuru aboneliği",
     paragraphs: [
-      "Sitemizden veya kayıt formundan duyurularımıza abone olursanız e-posta adresiniz, ilgilendiğiniz eğitimler, abonelik onay tarihiniz ve aboneliği nereden başlattığınız işlenir. Hukuki sebep açık rızanızdır (KVKK m. 5/1) ve 6563 sayılı Kanun kapsamında ticari elektronik ileti onayınız olarak saklanır.",
-      "Sitemizden başlatılan abonelikler, e-postanıza gönderilen bağlantıyı onaylamanızla başlar. Her duyuru e-postasındaki bağlantıyla tek tıkla abonelikten çıkabilir veya tercihlerinizi değiştirebilirsiniz; ayrılma talebiniz hemen uygulanır.",
+      "Sitemizden veya kayıt formundan duyurularımıza abone olursanız e-posta adresiniz, ilgilendiğiniz eğitimler, abonelik onay tarihiniz, aboneliği nereden başlattığınız ve hangi duyuruların size gönderildiği işlenir.",
+      "Hukuki sebep açık rızanızdır (KVKK m. 5/1). Bu onay, 6563 sayılı Elektronik Ticaretin Düzenlenmesi Hakkında Kanun kapsamında ticari elektronik ileti onayı olarak da kaydedilir; mevzuatın gerektirdiği hâllerde İleti Yönetim Sistemi’ne (İYS) bildirilir.",
+      "Sitemizden başlatılan abonelikler, e-postanıza gönderilen bağlantıyı onaylamanızla başlar; onaylamazsanız size duyuru gönderilmez. Kayıt formunda duyuru iznini işaretlemeniz hâlinde, kayıt olduğunuz e-posta adresi ayrıca onay gerekmeden listeye eklenir.",
+      "Duyurular yalnızca e-postayla gönderilir. Kayıt formunda SMS ve WhatsApp için de izin verdiyseniz, bu kanallardan duyuru ancak İYS kaydı tamamlandıktan sonra gönderilir.",
+      "Her duyuru e-postasındaki bağlantıyla tek tıkla abonelikten çıkabilir veya ilgi alanlarınızı değiştirebilirsiniz; ayrılma talebiniz hemen uygulanır ve size bir daha duyuru gönderilmez. Talebinizi info@eenstitu.com adresine yazarak da iletebilirsiniz.",
     ],
   },
   {
@@ -119,7 +122,9 @@ const ALL_PRIVACY_SECTIONS: LegalSection[] = [
   {
     title: "Ne kadar süre saklıyoruz?",
     paragraphs: [
-      "Kayıt, ödeme ve sertifika bilgileri ilgili mevzuatın öngördüğü süre boyunca (vergi ve ticari kayıtlar için 10 yıl); ödeme yapılmayan veya iptal edilen kayıtlar en geç 1 yıl içinde silinir. Rızaya dayalı veriler, rızanızı geri aldığınızda silinir veya anonim hâle getirilir.",
+      "Kayıt, ödeme ve sertifika bilgileri ilgili mevzuatın öngördüğü süre boyunca (vergi ve ticari kayıtlar için 10 yıl) saklanır; ödeme yapılmayan veya iptal edilen kayıtlar 1 yıl sonra otomatik olarak silinir.",
+      "Onaylanmayan abonelik talepleri 30 gün sonra silinir. Abonelikten çıktığınızda size bir daha ileti gönderilmez; onayınıza ve ayrılma tarihinize ilişkin kayıt, mevzuat gereği ve ayrılma talebinize uyduğumuzu gösterebilmek için 3 yıl saklanır, ardından silinir.",
+      "Diğer rızaya dayalı veriler, rızanızı geri aldığınızda silinir veya anonim hâle getirilir. Silinmesini istediğiniz veriler için dilediğiniz zaman başvurabilirsiniz.",
     ],
   },
   {

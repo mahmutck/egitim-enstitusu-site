@@ -7,7 +7,7 @@ import { certificateKey } from "../app/certificates/key";
 import { handleAdminRegistrations, handleAdminTrainings, handleCurrentTraining, handleRegister, paidParticipants, REGISTRATION_TABLES, setTrainingRecord } from "./registrations";
 import { handlePaymentCallback } from "./payments";
 import { NEWSLETTER_ENABLED } from "../app/newsletter/shared";
-import { handleAdminNewsletter, handleManage, handleOneClickUnsubscribe, handleSubscribe, NEWSLETTER_TABLES, runNewsletterQueue } from "./newsletter";
+import { handleAdminNewsletter, handleManage, handleOneClickUnsubscribe, handleSubscribe, NEWSLETTER_TABLES, runNewsletterQueue, runRetentionCleanup } from "./newsletter";
 import { formatDateRange } from "../app/registration/shared";
 import { INVITE_DELAY_DAYS, inviteCutoff, inviteDate, isEmail, NameDisplay, normalizeSerial, PROGRAM_LABELS, programOf, publicName, reminderCutoff, REVIEW_MAX, REVIEW_MIN, reviewInviteEmail, splitParticipantLine, surnameMatches, trainingFinished } from "../app/reviews/shared";
 
@@ -672,7 +672,7 @@ const worker = {
     const daily = !controller?.cron || controller.cron === "0 7 * * *";
     ctx.waitUntil((async () => {
       await ensureAdminDb(env);
-      if (daily) await runReviewInviteJob(env);
+      if (daily) { await runReviewInviteJob(env); await runRetentionCleanup(env); }
       if (NEWSLETTER_ENABLED) await runNewsletterQueue(env);
     })());
   },

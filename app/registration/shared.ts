@@ -56,7 +56,7 @@ export const PAYMENT_METHODS: Record<PaymentMethod, { label: string; enabled: bo
 export const ENABLED_PAYMENT_METHODS = (Object.keys(PAYMENT_METHODS) as PaymentMethod[]).filter((key) => PAYMENT_METHODS[key].enabled);
 
 /** Version of the participation agreement and privacy notice the registrant accepted. Bump when the texts change. */
-export const TERMS_VERSION = "2026-12-v1";
+export const TERMS_VERSION = "2026-12-v2";
 
 export type BankDetails = { bankName: string; accountName: string; iban: string };
 
