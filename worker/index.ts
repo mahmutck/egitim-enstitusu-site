@@ -667,9 +667,10 @@ function sitemapXml() {
 // const imageConfig: ImageConfig = { dangerouslyAllowSVG: true };
 
 const worker = {
-  async scheduled(controller: { cron?: string }, env: Env, ctx: ExecutionContext) {
-    // "0 7 * * *": daily review invitations. "*/15 * * * *": newsletter send queue.
-    const daily = !controller?.cron || controller.cron === "0 7 * * *";
+  async scheduled(controller: { cron?: string; scheduledTime?: number }, env: Env, ctx: ExecutionContext) {
+    // A single 15-minute trigger: the newsletter queue every time, the daily jobs on the 07:00 UTC run.
+    const at = controller?.scheduledTime ? new Date(controller.scheduledTime) : null;
+    const daily = !controller?.cron || controller.cron === "0 7 * * *" || Boolean(at && at.getUTCHours() === 7 && at.getUTCMinutes() < 15);
     ctx.waitUntil((async () => {
       await ensureAdminDb(env);
       if (daily) { await runReviewInviteJob(env); await runRetentionCleanup(env); }

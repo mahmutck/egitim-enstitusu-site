@@ -9,9 +9,10 @@
   ],
   "workers_dev": true,
   "triggers": {
-    // 07:00 UTC (10:00 Istanbul) daily: review invitations and reminders.
-    // Every 15 minutes: newsletter send queue (training announcements, manual announcements).
-    "crons": ["0 7 * * *", "*/15 * * * *"]
+    // One trigger every 15 minutes (the free plan allows 5 cron triggers per account):
+    // newsletter send queue on every run; review invitations, reminders and data clean-up
+    // on the 07:00 UTC (10:00 Istanbul) run.
+    "crons": ["*/15 * * * *"]
   },
   "observability": {
     "enabled": true

@@ -532,7 +532,11 @@ test("daily clean-up removes old unconfirmed subscriptions and unpaid registrati
   reg("odenmis-eski@x.com", "paid", now - 400 * DAY);
   reg("odenmemis-yeni@x.com", "awaiting_payment", now - 5 * DAY);
   let job;
-  await worker.scheduled({ cron: "0 7 * * *" }, testEnv, { waitUntil(p) { job = p; } });
+  // A 15-minute run outside the morning slot does not clean up; the 07:00 UTC run does.
+  await worker.scheduled({ cron: "*/15 * * * *", scheduledTime: Date.UTC(2026, 11, 3, 12, 30) }, testEnv, { waitUntil(p) { job = p; } });
+  await job;
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM subscribers").get().n, 5);
+  await worker.scheduled({ cron: "*/15 * * * *", scheduledTime: Date.UTC(2026, 11, 3, 7, 0) }, testEnv, { waitUntil(p) { job = p; } });
   await job;
   assert.deepEqual(db.prepare("SELECT email FROM subscribers ORDER BY email").all().map((r) => r.email), ["aktif@x.com", "yeni-ayrilan@x.com", "yeni-bekleyen@x.com"]);
   assert.deepEqual(db.prepare("SELECT email FROM registrations ORDER BY email").all().map((r) => r.email), ["odenmemis-yeni@x.com", "odenmis-eski@x.com"]);
